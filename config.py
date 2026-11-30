@@ -47,21 +47,24 @@ LIGHTGBM_VERBOSE = True
 
 # --- LightGBM ensemble-aware HPO stopping ---
 
-# Number of development meta-folds used to estimate downstream ensemble
-# generalization independently of the corresponding Optuna trajectories.
+# Number of folds in each stratified development-set meta-partition.
 LIGHTGBM_STOPPING_META_N_SPLITS = 5
+
+# Number of independently reshuffled stratified meta-partitions whose
+# repeat-level cross-fitted Brier scores are averaged at each checkpoint.
+LIGHTGBM_STOPPING_META_N_REPEATS = 5
 
 # Number of additional Optuna trials run per meta-fold between stopping checks.
 LIGHTGBM_STOPPING_CHECKPOINT_TRIALS = 100
 
 # Stop after this many consecutive checkpoints fail to improve the best
-# cross-fitted downstream-ensemble Brier score.
+# mean repeated cross-fitted downstream-ensemble Brier score.
 LIGHTGBM_STOPPING_PATIENCE = 10
 
 # Hard upper limit for each meta-fold Optuna trajectory.
 LIGHTGBM_STOPPING_MAX_TRIALS = 1000
 
-# Maximum number of independent meta-fold Optuna trajectories run in parallel.
+# Maximum number of repeated meta-fold Optuna trajectories run in parallel.
 # Each individual Optuna study and each LightGBM model remain single-threaded.
 LIGHTGBM_STOPPING_MAX_WORKERS = 5
 

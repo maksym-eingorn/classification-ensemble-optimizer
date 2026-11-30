@@ -11,7 +11,7 @@ import joblib
 import numpy as np
 import optuna
 from sklearn.metrics import brier_score_loss
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import RepeatedStratifiedKFold
 
 from ensemble.greedy_selection import find_greedy_ensemble
 from ensemble.oof_matrix import OOFResultBlock, build_oof_matrix
@@ -121,7 +121,48 @@ def _validate_trial_sequence(trial_numbers: np.ndarray) -> None:
         )
 
 
+def _build_repeated_meta_splits(
+    X_dev: np.ndarray,
+    y_dev: np.ndarray,
+    meta_n_splits: int,
+    meta_n_repeats: int,
+    seed: int
+) -> list[tuple[int, int, np.ndarray, np.ndarray]]:
+    """Build deterministic repeated stratified meta-fold assignments."""
+    splitter = RepeatedStratifiedKFold(
+        n_splits=meta_n_splits,
+        n_repeats=meta_n_repeats,
+        random_state=seed
+    )
+
+    meta_splits: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+
+    for split_index, (train_idx, valid_idx) in enumerate(
+        splitter.split(X_dev, y_dev)
+    ):
+        repeat_number = (split_index // meta_n_splits) + 1
+        fold_number = (split_index % meta_n_splits) + 1
+
+        meta_splits.append((
+            repeat_number,
+            fold_number,
+            np.asarray(train_idx, dtype=int),
+            np.asarray(valid_idx, dtype=int)
+        ))
+
+    expected_split_count = meta_n_splits * meta_n_repeats
+
+    if len(meta_splits) != expected_split_count:
+        raise RuntimeError(
+            f"Expected {expected_split_count} repeated meta-fold splits, "
+            f"got {len(meta_splits)}."
+        )
+
+    return meta_splits
+
+
 def _run_meta_fold_checkpoint(
+    repeat_number: int,
     fold_number: int,
     X_dev: np.ndarray,
     y_dev: np.ndarray,
@@ -142,9 +183,9 @@ def _run_meta_fold_checkpoint(
     verbose: bool
 ) -> dict[str, object]:
     """
-    Advance one meta-fold Optuna trajectory by one block, rebuild its greedy
-    ensemble from the entire accumulated trial zoo, and evaluate the ensemble
-    on the untouched meta-holdout fold.
+    Advance one repeated meta-fold Optuna trajectory by one block, rebuild its
+    greedy ensemble from the entire accumulated trial zoo, and evaluate the
+    ensemble on the untouched meta-holdout fold.
     """
     fold_dir = Path(fold_dir_string)
     fold_dir.mkdir(parents=True, exist_ok=True)
@@ -177,7 +218,8 @@ def _run_meta_fold_checkpoint(
 
     if current_trials != expected_previous_trials:
         raise RuntimeError(
-            f"Meta-fold {fold_number} contains {current_trials} saved trials, "
+            f"Meta-repeat {repeat_number}, fold {fold_number} contains "
+            f"{current_trials} saved trials, "
             f"but {expected_previous_trials} were expected."
         )
 
@@ -232,7 +274,8 @@ def _run_meta_fold_checkpoint(
 
     if len(trial_numbers) != checkpoint_total:
         raise RuntimeError(
-            f"Meta-fold {fold_number} expected {checkpoint_total} trials "
+            f"Meta-repeat {repeat_number}, fold {fold_number} expected "
+            f"{checkpoint_total} trials "
             f"after this block, got {len(trial_numbers)}."
         )
 
@@ -270,6 +313,7 @@ def _run_meta_fold_checkpoint(
     )
 
     result: dict[str, object] = {
+        "repeat_number": repeat_number,
         "fold_number": fold_number,
         "n_trials": checkpoint_total,
         "valid_idx": valid_idx.astype(int),
@@ -295,12 +339,181 @@ def _run_meta_fold_checkpoint(
     return result
 
 
+def _aggregate_repeated_checkpoint_results(
+    fold_results: list[dict[str, object]],
+    y_dev: np.ndarray,
+    meta_n_splits: int,
+    meta_n_repeats: int,
+    expected_n_trials: int
+) -> tuple[float, list[float], list[list[float]], np.ndarray]:
+    """
+    Reconstruct one complete cross-fitted prediction vector per meta-repeat
+    and return the mean of the repeat-level Brier scores.
+    """
+    expected_result_count = meta_n_splits * meta_n_repeats
+
+    if len(fold_results) != expected_result_count:
+        raise RuntimeError(
+            f"Expected {expected_result_count} repeated meta-fold results, "
+            f"got {len(fold_results)}."
+        )
+
+    fold_results.sort(
+        key=lambda item: (
+            cast(int, item["repeat_number"]), cast(int, item["fold_number"])
+        )
+    )
+
+    repeat_probabilities = np.full(
+        (meta_n_repeats, len(y_dev)), np.nan, dtype=np.float64
+    )
+
+    assignment_counts = np.zeros(
+        (meta_n_repeats, len(y_dev)), dtype=np.int64
+    )
+
+    repeat_fold_brier_scores = np.full(
+        (meta_n_repeats, meta_n_splits), np.nan, dtype=np.float64
+    )
+
+    for fold_result in fold_results:
+        repeat_number = cast(int, fold_result["repeat_number"])
+        fold_number = cast(int, fold_result["fold_number"])
+        n_trials = cast(int, fold_result["n_trials"])
+
+        if not 1 <= repeat_number <= meta_n_repeats:
+            raise RuntimeError(f"Invalid meta-repeat number: {repeat_number}.")
+
+        if not 1 <= fold_number <= meta_n_splits:
+            raise RuntimeError(f"Invalid meta-fold number: {fold_number}.")
+
+        if n_trials != expected_n_trials:
+            raise RuntimeError(
+                f"Meta-repeat {repeat_number}, fold {fold_number} returned "
+                f"{n_trials} trials; expected {expected_n_trials}."
+            )
+
+        repeat_index = repeat_number - 1
+        fold_index = fold_number - 1
+
+        if np.isfinite(repeat_fold_brier_scores[repeat_index, fold_index]):
+            raise RuntimeError(
+                f"Duplicate result for meta-repeat {repeat_number}, "
+                f"fold {fold_number}."
+            )
+
+        valid_idx = np.asarray(fold_result["valid_idx"], dtype=int)
+
+        holdout_probabilities = np.asarray(
+            fold_result["holdout_probabilities"], dtype=np.float64
+        )
+
+        if valid_idx.ndim != 1 or len(valid_idx) < 1:
+            raise RuntimeError(
+                "Meta-fold validation indices must be a nonempty 1D array."
+            )
+
+        if len(np.unique(valid_idx)) != len(valid_idx):
+            raise RuntimeError(
+                "Meta-fold validation indices contain duplicates."
+            )
+
+        if np.any(valid_idx < 0) or np.any(valid_idx >= len(y_dev)):
+            raise RuntimeError(
+                "Meta-fold validation indices are outside the development set."
+            )
+
+        if holdout_probabilities.ndim != 1:
+            raise RuntimeError(
+                "Meta-fold holdout probabilities must be a 1D array."
+            )
+
+        if len(valid_idx) != len(holdout_probabilities):
+            raise RuntimeError(
+                "Meta-fold validation indices and probabilities have "
+                "inconsistent lengths."
+            )
+
+        if not np.all(np.isfinite(holdout_probabilities)):
+            raise RuntimeError(
+                "Meta-fold holdout probabilities are not finite."
+            )
+
+        if (
+            np.any(holdout_probabilities < 0.0)
+            or np.any(holdout_probabilities > 1.0)
+        ):
+            raise RuntimeError(
+                "Meta-fold holdout probabilities must lie in [0, 1]."
+            )
+
+        if np.any(assignment_counts[repeat_index, valid_idx] != 0):
+            raise RuntimeError(
+                f"Meta-repeat {repeat_number} assigns at least one "
+                "development sample to multiple holdout folds."
+            )
+
+        holdout_brier_score = cast(float, fold_result["holdout_brier_score"])
+
+        if (
+            not np.isfinite(holdout_brier_score)
+            or holdout_brier_score < 0.0
+            or holdout_brier_score > 1.0
+        ):
+            raise RuntimeError(
+                "Meta-fold holdout Brier score must be finite "
+                "and lie in [0, 1]."
+            )
+
+        repeat_probabilities[repeat_index, valid_idx] = holdout_probabilities
+
+        assignment_counts[repeat_index, valid_idx] += 1
+
+        repeat_fold_brier_scores[repeat_index, fold_index] = holdout_brier_score
+
+    if not np.all(assignment_counts == 1):
+        raise RuntimeError(
+            "Each development sample must receive exactly one "
+            "cross-fitted prediction in every meta-repeat."
+        )
+
+    if not np.all(np.isfinite(repeat_probabilities)):
+        raise RuntimeError(
+            "Repeated cross-fitted checkpoint probabilities are not finite."
+        )
+
+    if not np.all(np.isfinite(repeat_fold_brier_scores)):
+        raise RuntimeError("Repeated meta-fold Brier scores are not finite.")
+
+    repeat_cross_fitted_brier_scores = [
+        float(
+            brier_score_loss(
+                y_dev,
+                repeat_probabilities[repeat_index],
+                pos_label=1,
+                scale_by_half=True
+            )
+        )
+        for repeat_index in range(meta_n_repeats)
+    ]
+
+    cross_fitted_brier_score = float(np.mean(repeat_cross_fitted_brier_scores))
+
+    return (
+        cross_fitted_brier_score,
+        repeat_cross_fitted_brier_scores,
+        repeat_fold_brier_scores.astype(float).tolist(),
+        repeat_probabilities
+    )
+
+
 def run_lightgbm_ensemble_aware_stopping(
     X_dev,
     y_dev,
     output_dir: str | Path,
     feature_set: str,
     meta_n_splits: int,
+    meta_n_repeats: int,
     checkpoint_trials: int,
     patience: int,
     max_trials: int,
@@ -316,20 +529,21 @@ def run_lightgbm_ensemble_aware_stopping(
     verbose: bool = False
 ) -> dict[str, object]:
     """
-    Select an Optuna trial budget by cross-fitted downstream-ensemble
-    performance, using strict improvement and checkpoint patience.
+    Select an Optuna trial budget by mean repeated cross-fitted
+    downstream-ensemble performance, using strict improvement and checkpoint
+    patience.
     """
     X_dev, y_dev = validate_binary_classification_inputs(X_dev, y_dev)
 
     validate_random_seed(seed, "seed")
     validate_positive_integer(meta_n_splits, "meta_n_splits")
+    validate_positive_integer(meta_n_repeats, "meta_n_repeats")
     validate_positive_integer(checkpoint_trials, "checkpoint_trials")
     validate_positive_integer(patience, "patience")
     validate_positive_integer(max_trials, "max_trials")
     validate_positive_integer(max_workers, "max_workers")
     validate_positive_integer(
-        greedy_ensemble_size,
-        "greedy_ensemble_size"
+        greedy_ensemble_size, "greedy_ensemble_size"
     )
 
     validate_stratified_kfold_settings(meta_n_splits, y_dev)
@@ -339,9 +553,12 @@ def run_lightgbm_ensemble_aware_stopping(
             "max_trials must be an exact multiple of checkpoint_trials."
         )
 
-    if max_workers > meta_n_splits:
+    total_meta_trajectories = meta_n_splits * meta_n_repeats
+
+    if max_workers > total_meta_trajectories:
         raise ValueError(
-            "max_workers cannot exceed meta_n_splits."
+            "max_workers cannot exceed the total number of repeated "
+            "meta-fold trajectories."
         )
 
     if feature_set != "original":
@@ -364,6 +581,7 @@ def run_lightgbm_ensemble_aware_stopping(
     settings = {
         "feature_set": feature_set,
         "meta_n_splits": meta_n_splits,
+        "meta_n_repeats": meta_n_repeats,
         "checkpoint_trials": checkpoint_trials,
         "patience": patience,
         "max_trials": max_trials,
@@ -416,11 +634,13 @@ def run_lightgbm_ensemble_aware_stopping(
     else:
         checkpoint_probabilities = {}
 
-    meta_splitter = StratifiedKFold(
-        n_splits=meta_n_splits, shuffle=True, random_state=seed
+    meta_splits = _build_repeated_meta_splits(
+        X_dev,
+        y_dev,
+        meta_n_splits=meta_n_splits,
+        meta_n_repeats=meta_n_repeats,
+        seed=seed
     )
-
-    meta_splits = list(meta_splitter.split(X_dev, y_dev))
 
     if history:
         current_trials = cast(int, history[-1]["n_trials"])
@@ -454,18 +674,22 @@ def run_lightgbm_ensemble_aware_stopping(
         with ProcessPoolExecutor(
             max_workers=max_workers
         ) as executor:
-            for fold_offset, (train_idx, valid_idx) in enumerate(
-                meta_splits, start=1
-            ):
-                fold_dir = output_path / f"meta_fold_{fold_offset}"
+            for (
+                repeat_number, fold_number, train_idx, valid_idx
+            ) in meta_splits:
+                fold_dir = (
+                    output_path / f"meta_repeat_{repeat_number}"
+                    / f"meta_fold_{fold_number}"
+                )
 
                 future = executor.submit(
                     _run_meta_fold_checkpoint,
-                    fold_offset,
+                    repeat_number,
+                    fold_number,
                     X_dev,
                     y_dev,
-                    np.asarray(train_idx, dtype=int),
-                    np.asarray(valid_idx, dtype=int),
+                    train_idx,
+                    valid_idx,
                     str(fold_dir),
                     current_trials,
                     checkpoint_trials,
@@ -485,46 +709,23 @@ def run_lightgbm_ensemble_aware_stopping(
 
             fold_results = [future.result() for future in futures]
 
-        fold_results.sort(
-            key=lambda item: cast(int, item["fold_number"])
+        (
+            cross_fitted_brier_score,
+            repeat_cross_fitted_brier_scores,
+            repeat_fold_brier_scores,
+            repeat_cross_fitted_probabilities
+        ) = _aggregate_repeated_checkpoint_results(
+            fold_results,
+            y_dev,
+            meta_n_splits=meta_n_splits,
+            meta_n_repeats=meta_n_repeats,
+            expected_n_trials=next_trials
         )
 
-        cross_fitted_probabilities = np.full(
-            len(y_dev), np.nan, dtype=np.float64
-        )
-
-        fold_brier_scores = []
-
-        for fold_result in fold_results:
-            valid_idx = np.asarray(fold_result["valid_idx"], dtype=int)
-
-            holdout_probabilities = np.asarray(
-                fold_result["holdout_probabilities"], dtype=np.float64
-            )
-
-            if len(valid_idx) != len(holdout_probabilities):
-                raise RuntimeError(
-                    "Meta-fold validation indices and probabilities have "
-                    "inconsistent lengths."
-                )
-
-            cross_fitted_probabilities[valid_idx] = holdout_probabilities
-
-            fold_brier_scores.append(float(fold_result["holdout_brier_score"]))
-
-        if not np.all(np.isfinite(cross_fitted_probabilities)):
-            raise RuntimeError(
-                "Cross-fitted checkpoint probabilities are not finite."
-            )
-
-        cross_fitted_brier_score = float(
-            brier_score_loss(
-                y_dev,
-                cross_fitted_probabilities,
-                pos_label=1,
-                scale_by_half=True
-            )
-        )
+        fold_brier_scores = [
+            score for repeat_scores in repeat_fold_brier_scores
+            for score in repeat_scores
+        ]
 
         is_new_best = cross_fitted_brier_score < best_score
 
@@ -538,7 +739,11 @@ def run_lightgbm_ensemble_aware_stopping(
         history_entry: dict[str, object] = {
             "n_trials": next_trials,
             "cross_fitted_brier_score": cross_fitted_brier_score,
+            "repeat_cross_fitted_brier_scores": (
+                repeat_cross_fitted_brier_scores
+            ),
             "fold_brier_scores": fold_brier_scores,
+            "repeat_fold_brier_scores": repeat_fold_brier_scores,
             "is_new_best": is_new_best,
             "best_budget_after_checkpoint": best_budget,
             "best_brier_after_checkpoint": best_score,
@@ -548,7 +753,7 @@ def run_lightgbm_ensemble_aware_stopping(
         history.append(history_entry)
 
         checkpoint_probabilities[next_trials] = (
-            cross_fitted_probabilities.astype(np.float32)
+            repeat_cross_fitted_probabilities.astype(np.float32)
         )
 
         joblib.dump(checkpoint_probabilities, probabilities_path, compress=3)
@@ -556,12 +761,14 @@ def run_lightgbm_ensemble_aware_stopping(
 
         print(
             f"Checkpoint {next_trials}: "
-            f"cross-fitted ensemble Brier = "
+            f"mean repeated cross-fitted ensemble Brier = "
             f"{cross_fitted_brier_score:.5f}"
         )
         print(
-            "Meta-fold Brier scores: "
-            + ", ".join(f"{score:.5f}" for score in fold_brier_scores)
+            "Repeat cross-fitted Brier scores: "
+            + ", ".join(
+                f"{score:.5f}" for score in repeat_cross_fitted_brier_scores
+            )
         )
 
         if is_new_best:
@@ -585,7 +792,10 @@ def run_lightgbm_ensemble_aware_stopping(
         stop_reason = "max_trials"
 
     summary: dict[str, object] = {
-        "method": "cross_fitted_lightgbm_greedy_ensemble_aware_hpo_stopping",
+        "method": (
+            "repeated_cross_fitted_lightgbm_greedy_"
+            "ensemble_aware_hpo_stopping"
+        ),
         "completed": True,
         "selected_budget": best_budget,
         "selected_cross_fitted_brier_score": best_score,
@@ -594,6 +804,7 @@ def run_lightgbm_ensemble_aware_stopping(
         "checkpoint_trials": checkpoint_trials,
         "patience": patience,
         "meta_n_splits": meta_n_splits,
+        "meta_n_repeats": meta_n_repeats,
         "history": history
     }
 

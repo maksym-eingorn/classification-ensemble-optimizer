@@ -35,7 +35,9 @@ class StoppingCheckpointRecord(TypedDict):
     data_split_seed: int
     budget: int
     cross_fitted_brier_score: float
+    repeat_cross_fitted_brier_scores: list[float]
     fold_brier_scores: list[float]
+    repeat_fold_brier_scores: list[list[float]]
 
 
 class StoppingSeedRecord(TypedDict):

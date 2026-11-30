@@ -20,7 +20,7 @@ from tuning.feature_sets import (
 
 
 def main() -> None:
-    """Run cross-fitted LightGBM ensemble-aware Optuna stopping."""
+    """Run repeated cross-fitted LightGBM ensemble-aware Optuna stopping."""
     validate_lightgbm_feature_set(config.LIGHTGBM_FEATURE_SET)
 
     prepared_data_dir = get_dataset_output_dir(
@@ -44,6 +44,7 @@ def main() -> None:
         output_dir=output_dir,
         feature_set=config.LIGHTGBM_FEATURE_SET,
         meta_n_splits=config.LIGHTGBM_STOPPING_META_N_SPLITS,
+        meta_n_repeats=config.LIGHTGBM_STOPPING_META_N_REPEATS,
         checkpoint_trials=config.LIGHTGBM_STOPPING_CHECKPOINT_TRIALS,
         patience=config.LIGHTGBM_STOPPING_PATIENCE,
         max_trials=config.LIGHTGBM_STOPPING_MAX_TRIALS,
@@ -72,7 +73,7 @@ def main() -> None:
     print("LightGBM ensemble-aware HPO stopping completed.")
     print(f"Selected Optuna budget: {selected_budget} trials")
     print(
-        f"Selected cross-fitted ensemble Brier score: "
+        f"Selected mean repeated cross-fitted ensemble Brier score: "
         f"{selected_brier_score:.5f}"
     )
     print(f"Stopping checkpoint: {stopping_checkpoint} trials")
