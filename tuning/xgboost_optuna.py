@@ -19,6 +19,99 @@ from tuning.validation import (
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
+XGBoostHyperparams = dict[str, object]
+
+
+def suggest_xgboost_hyperparams(
+    trial: optuna.trial.Trial,
+    n_estimators_min: int,
+    n_estimators_max: int,
+    n_estimators_step: int
+) -> XGBoostHyperparams:
+    """Suggest one XGBoost hyperparameter configuration."""
+    return {
+        "n_estimators": trial.suggest_int(
+            "n_estimators",
+            n_estimators_min,
+            n_estimators_max,
+            step=n_estimators_step
+        ),
+        "learning_rate": trial.suggest_float(
+            "learning_rate", 0.01, 0.3, log=True
+        ),
+        "max_depth": trial.suggest_int(
+            "max_depth", 2, 15
+        ),
+        "subsample": trial.suggest_float(
+            "subsample", 0.5, 1.0
+        ),
+        "colsample_bytree": trial.suggest_float(
+            "colsample_bytree", 0.5, 1.0
+        ),
+        "colsample_bynode": trial.suggest_float(
+            "colsample_bynode", 0.6, 1.0
+        ),
+        "min_child_weight": trial.suggest_float(
+            "min_child_weight", 0.01, 50.0, log=True
+        ),
+        "gamma": trial.suggest_float(
+            "gamma", 0.0, 10.0
+        ),
+        "reg_lambda": trial.suggest_float(
+            "reg_lambda", 0.001, 30.0, log=True
+        ),
+        "reg_alpha": trial.suggest_float(
+            "reg_alpha", 0.001, 30.0, log=True
+        )
+    }
+
+
+def evaluate_xgboost_hyperparams_oof(
+    X_dev: np.ndarray,
+    y_dev: np.ndarray,
+    params: XGBoostHyperparams,
+    n_splits: int,
+    seed: int
+) -> tuple[np.ndarray, float, np.ndarray]:
+    """Evaluate one XGBoost configuration by stratified K-fold OOF Brier."""
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+
+    oof_probability = np.zeros(len(y_dev), dtype=np.float32)
+    per_fold_brier_scores = []
+
+    for train_idx, valid_idx in skf.split(X_dev, y_dev):
+        X_train, X_valid = X_dev[train_idx], X_dev[valid_idx]
+        y_train, y_valid = y_dev[train_idx], y_dev[valid_idx]
+
+        model = xgb.XGBClassifier(
+            objective="binary:logistic",
+            random_state=seed,
+            tree_method="hist",
+            n_jobs=1,
+            verbosity=0,
+            **params
+        )
+
+        model.fit(X_train, y_train)
+        y_probability = model.predict_proba(X_valid)[:, 1]
+
+        oof_probability[valid_idx] = y_probability
+
+        fold_brier_score = brier_score_loss(
+            y_valid, y_probability, pos_label=1, scale_by_half=True
+        )
+        per_fold_brier_scores.append(fold_brier_score)
+
+    fold_brier_scores_array = np.asarray(per_fold_brier_scores, dtype=float)
+
+    oof_brier_score = float(
+        brier_score_loss(
+            y_dev, oof_probability, pos_label=1, scale_by_half=True
+        )
+    )
+
+    return oof_probability, oof_brier_score, fold_brier_scores_array
+
 
 def run_optuna_kfold_xgboost(
     X_dev,
@@ -117,75 +210,14 @@ def run_optuna_kfold_xgboost(
     results = []
 
     def objective_xgb(trial: optuna.trial.Trial) -> float:
-        params = {
-            "n_estimators": trial.suggest_int(
-                "n_estimators",
-                n_estimators_min,
-                n_estimators_max,
-                step=n_estimators_step
-            ),
-            "learning_rate": trial.suggest_float(
-                "learning_rate", 0.01, 0.3, log=True
-            ),
-            "max_depth": trial.suggest_int(
-                "max_depth", 2, 15
-            ),
-            "subsample": trial.suggest_float(
-                "subsample", 0.5, 1.0
-            ),
-            "colsample_bytree": trial.suggest_float(
-                "colsample_bytree", 0.5, 1.0
-            ),
-            "colsample_bynode": trial.suggest_float(
-                "colsample_bynode", 0.6, 1.0
-            ),
-            "min_child_weight": trial.suggest_float(
-                "min_child_weight", 0.01, 50.0, log=True
-            ),
-            "gamma": trial.suggest_float(
-                "gamma", 0.0, 10.0
-            ),
-            "reg_lambda": trial.suggest_float(
-                "reg_lambda", 0.001, 30.0, log=True
-            ),
-            "reg_alpha": trial.suggest_float(
-                "reg_alpha", 0.001, 30.0, log=True
-            )
-        }
-
-        skf = StratifiedKFold(
-            n_splits=n_splits, shuffle=True, random_state=seed
+        params = suggest_xgboost_hyperparams(
+            trial, n_estimators_min, n_estimators_max, n_estimators_step
         )
 
-        oof_probability = np.zeros(len(y_dev), dtype=np.float32)
-        per_fold_brier_scores = []
-
-        for train_idx, valid_idx in skf.split(X_dev, y_dev):
-            X_train, X_valid = X_dev[train_idx], X_dev[valid_idx]
-            y_train, y_valid = y_dev[train_idx], y_dev[valid_idx]
-
-            model = xgb.XGBClassifier(
-                objective="binary:logistic",
-                random_state=seed,
-                tree_method="hist",
-                n_jobs=1,
-                verbosity=0,
-                **params
-            )
-
-            model.fit(X_train, y_train)
-            y_probability = model.predict_proba(X_valid)[:, 1]
-
-            oof_probability[valid_idx] = y_probability
-
-            fold_brier_score = brier_score_loss(
-                y_valid, y_probability, pos_label=1, scale_by_half=True
-            )
-            per_fold_brier_scores.append(fold_brier_score)
-
-        fold_brier_scores_array = np.array(per_fold_brier_scores, dtype=float)
-        oof_brier_score = brier_score_loss(
-            y_dev, oof_probability, pos_label=1, scale_by_half=True
+        (
+            oof_probability, oof_brier_score, fold_brier_scores_array
+        ) = evaluate_xgboost_hyperparams_oof(
+            X_dev, y_dev, params, n_splits=n_splits, seed=seed
         )
 
         results.append((
