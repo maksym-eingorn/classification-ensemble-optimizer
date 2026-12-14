@@ -7,6 +7,7 @@ import numpy as np
 
 from datasets.breast_cancer import load_breast_cancer_dataset
 from datasets.digits_binary import load_binary_digits_dataset
+from datasets.spambase import load_spambase_dataset
 
 
 def load_dataset(dataset_name: str) -> tuple[np.ndarray, np.ndarray]:
@@ -45,6 +46,10 @@ def load_dataset(dataset_name: str) -> tuple[np.ndarray, np.ndarray]:
             0 = digit zero
             1 = digit one
 
+        spambase:
+            0 = non-spam
+            1 = spam
+
     This common representation allows downstream preprocessing, hyperparameter
     optimization, out-of-fold probability generation, ensemble selection, and
     evaluation to operate independently of the chosen dataset.
@@ -64,6 +69,12 @@ def load_dataset(dataset_name: str) -> tuple[np.ndarray, np.ndarray]:
             Binary subset of the handwritten Digits dataset, restricted to
             digits 0 and 1.
             Contains 360 samples and 64 numerical features.
+
+        "spambase"
+            UCI Spambase dataset for binary email classification.
+            Contains 4601 samples and 57 numerical features derived from word
+            frequencies, character frequencies, and capital-letter run-length
+            statistics.
 
         Dataset identifiers are case-sensitive.
 
@@ -96,6 +107,16 @@ def load_dataset(dataset_name: str) -> tuple[np.ndarray, np.ndarray]:
     observations may be used to estimate preprocessing parameters at each stage
     of the experimental procedure.
 
+    The Breast Cancer Wisconsin and Digits datasets are obtained through
+    scikit-learn's built-in dataset-loading functions. Spambase is loaded from a
+    fixed local copy of the original UCI data file, whose structural and
+    numerical properties are validated by its dataset-specific loader.
+
+    These differences in data acquisition are encapsulated within the
+    individual loading implementations. The downstream pipeline receives the
+    same numerical feature-target representation regardless of the selected
+    dataset's original source or storage format.
+
     To extend the project with another binary classification dataset, a
     corresponding dataset-specific loader can be implemented and registered in
     this dispatcher. The new loader should preserve the common feature-target
@@ -111,6 +132,9 @@ def load_dataset(dataset_name: str) -> tuple[np.ndarray, np.ndarray]:
     if dataset_name == "digits_binary":
         return load_binary_digits_dataset()
 
+    if dataset_name == "spambase":
+        return load_spambase_dataset()
+
     # Reject unsupported dataset identifiers explicitly rather than silently
     # falling back to a default dataset. A silent fallback could cause an
     # experiment to operate on unintended data while its configuration and
@@ -118,5 +142,5 @@ def load_dataset(dataset_name: str) -> tuple[np.ndarray, np.ndarray]:
     # and reproducibility of results.
     raise ValueError(
         f"Unsupported dataset: {dataset_name}. "
-        "Currently supported: breast_cancer, digits_binary."
+        "Currently supported: breast_cancer, digits_binary, spambase."
     )
