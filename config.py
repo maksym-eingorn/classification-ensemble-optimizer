@@ -14,8 +14,8 @@ DATA_SPLIT_SEED = 100
 
 # --- Dataset settings ---
 
-# Currently supported: "breast_cancer", "digits_binary"
-DATASET_NAME = "breast_cancer"
+# Currently supported: "breast_cancer", "digits_binary", "spambase"
+DATASET_NAME = "spambase"
 
 TEST_SIZE = 0.2
 
@@ -31,6 +31,29 @@ XGBOOST_N_ESTIMATORS_MIN = 100
 XGBOOST_N_ESTIMATORS_MAX = 1000
 XGBOOST_N_ESTIMATORS_STEP = 50
 XGBOOST_VERBOSE = True
+
+# --- XGBoost ensemble-aware HPO stopping ---
+
+# Number of folds in each stratified development-set meta-partition.
+XGBOOST_STOPPING_META_N_SPLITS = 5
+
+# Number of independently reshuffled stratified meta-partitions whose
+# repeat-level cross-fitted Brier scores are averaged at each checkpoint.
+XGBOOST_STOPPING_META_N_REPEATS = 5
+
+# Number of additional Optuna trials run per meta-fold between stopping checks.
+XGBOOST_STOPPING_CHECKPOINT_TRIALS = 100
+
+# Stop after this many consecutive checkpoints fail to improve the best
+# mean repeated cross-fitted downstream-ensemble Brier score.
+XGBOOST_STOPPING_PATIENCE = 10
+
+# Hard upper limit for each meta-fold Optuna trajectory.
+XGBOOST_STOPPING_MAX_TRIALS = 1000
+
+# Maximum number of repeated meta-fold Optuna trajectories run in parallel.
+# Each individual Optuna study and each XGBoost model remain single-threaded.
+XGBOOST_STOPPING_MAX_WORKERS = 5
 
 # --- LightGBM Optuna tuning ---
 
